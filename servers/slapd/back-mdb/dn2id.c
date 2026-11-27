@@ -194,6 +194,19 @@ int mdb_dn2id_delete(Operation *op, MDBX_cursor *mc, ID id, ID nsubs) {
 
   Debug(LDAP_DEBUG_TRACE, "=> mdb_dn2id_delete 0x%lx\n", id);
 
+  /* Remember the key holding our child-node (the parent's entryID)
+   * before deletion. Since libmdbx 0.15 (its issue #301) deleting the
+   * last multi-value of a key moves the cursor to the next record, so
+   * MDBX_GET_CURRENT after mdbx_cursor_del() would return the next
+   * key instead of the parent's one. */
+  MDBX_val cur_key;
+  rc = mdbx_cursor_get(mc, &cur_key, NULL, MDBX_GET_CURRENT);
+  if (rc != 0) {
+    Debug(LDAP_DEBUG_TRACE, "<= mdb_dn2id_delete 0x%lx: get_current failed: %s (%d)\n", id, mdbx_strerror(rc), rc);
+    return rc;
+  }
+  memcpy(&nid, cur_key.iov_base, sizeof(ID));
+
   /* Delete our ID from the parent's list */
   rc = mdbx_cursor_del(mc, 0);
 
@@ -203,10 +216,6 @@ int mdb_dn2id_delete(Operation *op, MDBX_cursor *mc, ID id, ID nsubs) {
    */
   if (rc == 0) {
     MDBX_val key, data;
-    if (nsubs) {
-      mdbx_cursor_get(mc, &key, NULL, MDBX_GET_CURRENT);
-      memcpy(&nid, key.iov_base, sizeof(ID));
-    }
     key.iov_len = sizeof(ID);
     key.iov_base = &id;
     rc = mdbx_cursor_get(mc, &key, &data, MDBX_SET);
