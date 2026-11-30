@@ -424,12 +424,13 @@ int mdb_id2entry_delete(BackendDB *be, MDBX_txn *tid, Entry *e) {
   if (rc) {
     if (rc == MDBX_NOTFOUND)
       rc = MDBX_SUCCESS;
+    mdbx_cursor_close(mvc);
     return rc;
   }
   while (*(ID *)key.iov_base == e->e_id) {
     rc = mdbx_cursor_del(mvc, MDBX_NODUPDATA);
     if (rc)
-      return rc;
+      break;
     rc = mdbx_cursor_get(mvc, &key, NULL, MDBX_GET_CURRENT);
     if (rc) {
       if (rc == MDBX_NOTFOUND)
@@ -437,6 +438,7 @@ int mdb_id2entry_delete(BackendDB *be, MDBX_txn *tid, Entry *e) {
       break;
     }
   }
+  mdbx_cursor_close(mvc);
   return rc;
 }
 
