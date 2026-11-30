@@ -121,15 +121,14 @@ macro(semver_parse str)
       set(_semver_ok TRUE)
     else()
       set(_semver_err
-          # "Поля prerelease и/или buildmetadata (подстрока `-foo+bar` в составе `0.0.0[.0][-foo][+bar]`) не соответствуют SemVer-спецификации"
+          # "Поля prerelease и/или buildmetadata (подстрока `-foo+bar` в составе `0.0.0[.0][-foo][+bar]`) не
+          # соответствуют SemVer-спецификации"
           "The prerelease and/or buildmetadata fields (substring `-foo+bar` as part of `0.0.0[.0][-foo][+bar]`) do not comply with the SemVer specification"
       )
     endif()
   else()
-    set(_semver_err
-      # "Версионная отметка в целом не соответствует шаблону `0.0.0[.0][-foo][+bar]` SemVer-спецификации"
-      "The version mark as a whole does not match the pattern `0.0.0[.0][-foo][+bar]` of the SemVer specification"
-    )
+    set(_semver_err # "Версионная отметка в целом не соответствует шаблону `0.0.0[.0][-foo][+bar]` SemVer-спецификации"
+        "The version mark as a whole does not match the pattern `0.0.0[.0][-foo][+bar]` of the SemVer specification")
   endif()
 endmacro(semver_parse)
 
@@ -231,10 +230,8 @@ macro(semver_provide name source_root_directory build_directory_for_json_output 
     set(_version_from "${source_root_directory}/VERSION.json")
 
     if(CMAKE_VERSION VERSION_LESS 3.19)
-      message(FATAL_ERROR
-        # "Требуется CMake версии >= 3.19 для чтения VERSION.json"
-        "Requires CMake version >= 3.19 to parse VERSION.json"
-      )
+      message(FATAL_ERROR # "Требуется CMake версии >= 3.19 для чтения VERSION.json"
+                          "Requires CMake version >= 3.19 to parse VERSION.json")
     endif()
     file(
       STRINGS "${_version_from}" _versioninfo_json NEWLINE_CONSUME
@@ -255,10 +252,8 @@ macro(semver_provide name source_root_directory build_directory_for_json_output 
       message(FATAL_ERROR "SemVer `${_semver}` from ${_version_from}: ${_semver_err}")
     endif()
   else()
-    message(FATAL_ERROR
-      # "Отсутствует `VERSION.json` с информацией о версии"
-      "The `VERSION.json` with version information is missing"
-    )
+    message(FATAL_ERROR # "Отсутствует `VERSION.json` с информацией о версии"
+                        "The `VERSION.json` with version information is missing")
   endif()
 
   if(NOT _git_describe
@@ -340,3 +335,77 @@ macro(semver_provide name source_root_directory build_directory_for_json_output 
 endmacro(semver_provide)
 
 cmake_policy(POP)
+
+# Scales the explicitly set TIMEOUT properties of all already-registered tests
+# of the current directory: by the platform/configuration factor, and
+# additionally by the valgrind/memcheck factor when the memcheck runs are
+# enabled. Call it at the end of every CMakeLists.txt that registers tests -
+# the per-directory calls keep the directory-scoped tests visible, and cover
+# the ones registered directly (the smoke chains, the tools, the examples)
+# which bypass the add_gtest()/add_simple_test() manifest resolution (the
+# helpers scale their results themselves at registration time). Each applied
+# factor leaves its mark (MDBX_TIMEOUT_SCALED, MDBX_TIMEOUT_SCALED4MEMCHECK)
+# on the test, so repeated calls never double-apply.
+#
+# The platform/configuration factor MDBX_TEST_TIMEOUT_SCALE lifts the per-test
+# budgets for the setups whose runners are systematically slower than the
+# reference x86-64 Linux configuration: the manifest
+# (tests/test-timeouts.cmake) and the explicit smoke/examples values are
+# calibrated for that reference ("~3x the runtime in the slowest
+# configuration", see tests/AGENTS.md, "Test timeouts"). The factors compose
+# multiplicatively (the macOS runners are ARM64 and their hosted storage
+# crawls under load, the Debug builds slow every scenario down by several
+# times). The factor is computed when the platform and the build type are
+# already settled - so an override must be set beforehand,
+# e.g. `-DMDBX_TEST_TIMEOUT_SCALE=4`.
+#
+# mdbx_test_timeout_scale_factor() resolves the factor once for both of its
+# consumers: the directory-wide CTest TIMEOUT lift below and the
+# MDBX_TEST_TIMEOUT_SCALE environment exported to the gtest/extra test
+# processes (which scale their in-test wall-clock budgets by it, in the same
+# way the CTest TIMEOUTs are scaled - the two mechanisms are one scheme and
+# must not double-count).
+function(mdbx_test_timeout_scale_factor out_var)
+  if(NOT DEFINED MDBX_TEST_TIMEOUT_SCALE)
+    set(${out_var} 1)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|armv[67]l?)$")
+      math(EXPR ${out_var} "${${out_var}} * 2")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+      math(EXPR ${out_var} "${${out_var}} * 2")
+    endif()
+    if(CMAKE_BUILD_TYPE_UPPERCASE STREQUAL "DEBUG")
+      math(EXPR ${out_var} "${${out_var}} * 2")
+    endif()
+  else()
+    set(${out_var} ${MDBX_TEST_TIMEOUT_SCALE})
+  endif()
+  set(${out_var} ${${out_var}} PARENT_SCOPE)
+endfunction()
+
+function(mdbx_scale_dir_test_timeouts)
+  mdbx_test_timeout_scale_factor(MDBX_TEST_TIMEOUT_SCALE)
+  get_property(mdbx_scale_timeouts_tests DIRECTORY PROPERTY TESTS)
+  foreach(mdbx_scale_timeouts_name IN LISTS mdbx_scale_timeouts_tests)
+    get_property(mdbx_scale_timeouts_current TEST ${mdbx_scale_timeouts_name} PROPERTY TIMEOUT)
+    if(mdbx_scale_timeouts_current)
+      set(mdbx_scale_timeouts_scaled "${mdbx_scale_timeouts_current}")
+      get_property(mdbx_scale_timeouts_marked TEST ${mdbx_scale_timeouts_name} PROPERTY MDBX_TIMEOUT_SCALED)
+      if(NOT mdbx_scale_timeouts_marked)
+        math(EXPR mdbx_scale_timeouts_scaled "${mdbx_scale_timeouts_scaled} * ${MDBX_TEST_TIMEOUT_SCALE}")
+        set_tests_properties(${mdbx_scale_timeouts_name} PROPERTIES TIMEOUT ${mdbx_scale_timeouts_scaled}
+                                                                    MDBX_TIMEOUT_SCALED TRUE)
+      endif()
+      if(MEMORYCHECK_COMMAND
+         OR CMAKE_MEMORYCHECK_COMMAND
+         OR ENABLE_MEMCHECK)
+        get_property(mdbx_scale_timeouts_marked TEST ${mdbx_scale_timeouts_name} PROPERTY MDBX_TIMEOUT_SCALED4MEMCHECK)
+        if(NOT mdbx_scale_timeouts_marked)
+          math(EXPR mdbx_scale_timeouts_scaled "${mdbx_scale_timeouts_scaled} * 42")
+          set_tests_properties(${mdbx_scale_timeouts_name} PROPERTIES TIMEOUT ${mdbx_scale_timeouts_scaled}
+                                                                      MDBX_TIMEOUT_SCALED4MEMCHECK TRUE)
+        endif()
+      endif()
+    endif()
+  endforeach()
+endfunction()

@@ -1,11 +1,14 @@
-/// \copyright SPDX-License-Identifier: Apache-2.0
-/// \author Леонид Юрьев aka Leonid Yuriev <leo@yuriev.ru> \date 2026
-/// \file The example of using the libmdbx modern C++ API.
+// EN: The example of using the libmdbx modern C++ API.
+// EN: Author: Leonid Yuriev <leo@yuriev.ru>, 2026.
+// RU: Пример использования современного C++ API libmdbx.
+// RU: Автор: Леонид Юрьев aka Leonid Yuriev <leo@yuriev.ru>, 2026.
+// SPDX-License-Identifier: Apache-2.0
 
 #include <iostream>
 #include <mdbx.h++>
 
-/* This is a minimal example now, which will be expanded soon. */
+// EN: This is a minimal example now, which will be expanded soon.
+// RU: Сейчас это минимальный пример, который будет расширен в ближайшее время.
 
 static void thousand(const mdbx::path &database_pathname, const mdbx::env::mode mode,
                      mdbx::env::durability durability) {
@@ -63,10 +66,10 @@ static bool doit(const mdbx::path &database_pathname) {
   txn.insert(map, buffer::key_from_jsonInteger(1), buffer("c"));
   txn.insert(map, mdbx::slice::wrap(uint64_t(0xaBad1dea)), buffer::base58("aBad1dea"));
   mdbx::slice reserve;
-  /* [[may_unused]] */auto value = txn.replace_reserve<buffer>(map, mdbx::slice::wrap(zero), 100, reserve);
+  /* [[may_unused]] */ auto value = txn.replace_reserve<buffer>(map, mdbx::slice::wrap(zero), 100, reserve);
   memset(reserve.data(), 'Z', reserve.size());
-  /* [[may_unused]] */value = txn.replace<buffer>(map, mdbx::slice::wrap(zero), "1");
-  /* [[may_unused]] */value = txn.extract<buffer>(map, mdbx::slice::wrap(zero));
+  /* [[may_unused]] */ value = txn.replace<buffer>(map, mdbx::slice::wrap(zero), "1");
+  /* [[may_unused]] */ value = txn.extract<buffer>(map, mdbx::slice::wrap(zero));
   txn.commit_embark_read();
 
   auto cursor = txn.open_cursor(map);
@@ -89,7 +92,9 @@ static bool doit(const mdbx::path &database_pathname) {
     size_t count = 0;
     cursor.fullscan([&](const mdbx::pair &) -> bool {
       count += 1;
-      return /* don't break but continue scanning */ false;
+      // EN: don't break but continue scanning
+      // RU: не прерывать, а продолжить сканирование
+      return false;
     });
     nested.abort();
 
@@ -107,11 +112,11 @@ static bool doit(const mdbx::path &database_pathname) {
 
 int main(int, const char *[]) {
   try {
-    const mdbx::path bench_database =
-#if !(defined(_WIN32) || defined(_WIN64) || defined(_WINDOWS))
-        "/tmp/"
-#endif /* !Windows */
-        "bench_example_database.mdbx";
+    // On Windows with C++ < 17 `mdbx::path` is `std::wstring`, so only a
+    // wide literal matches; with `std::filesystem::path` (C++17+) or on POSIX
+    // the ordinary narrow form is fine. Keeping this example minimal, we do
+    // not perform any UTF-8 transcoding here.
+    const mdbx::path bench_database = MDBX_PATHNAME_T("bench_example");
     thousand(bench_database, mdbx::env::mode::write_file_io, mdbx::env::durability::robust_synchronous);
     thousand(bench_database, mdbx::env::mode::write_file_io, mdbx::env::durability::half_synchronous_weak_last);
     thousand(bench_database, mdbx::env::mode::write_file_io, mdbx::env::durability::lazy_weak_tail);
@@ -120,7 +125,7 @@ int main(int, const char *[]) {
     thousand(bench_database, mdbx::env::mode::write_mapped_io, mdbx::env::durability::half_synchronous_weak_last);
     thousand(bench_database, mdbx::env::mode::write_mapped_io, mdbx::env::durability::lazy_weak_tail);
     thousand(bench_database, mdbx::env::mode::write_mapped_io, mdbx::env::durability::whole_fragile);
-    return doit("example_database") ? EXIT_SUCCESS : EXIT_FAILURE;
+    return doit(MDBX_PATHNAME_T("example_database")) ? EXIT_SUCCESS : EXIT_FAILURE;
   } catch (const std::exception &ex) {
     std::cerr << "Exception: " << ex.what() << "\n";
     return EXIT_FAILURE;

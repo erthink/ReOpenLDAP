@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.3-0-g251562b2 at 2026-08-09T13:18:46+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -25,35 +25,165 @@
 #define xMDBX_TOOLS /* Avoid using internal ASSERT(), etc */
 #include "mdbx-internals.h"
 
+#ifndef MDBX_TOOLS_COMMON_H
+#define MDBX_TOOLS_COMMON_H
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+#if IS_WINDOWS
+
+/* Bit of madness for Windows console */
+#ifndef mdbx_strerror
+#define mdbx_strerror mdbx_strerror_ANSI2OEM
+#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
+#endif
+
+static volatile BOOL user_break;
+static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
+  (void)dwCtrlType;
+  user_break = user_break ? 2 : 1;
+  return true;
+}
+
+static inline void tool_break_setup(void) { SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true); }
+
+#else /* !IS_WINDOWS */
+
+static volatile sig_atomic_t user_break;
+static void signal_handler(int sig) {
+  (void)sig;
+  user_break = user_break ? 2 : 1;
+}
+
+static inline void tool_break_setup(void) {
+#ifdef SIGPIPE
+  signal(SIGPIPE, signal_handler);
+#endif
+#ifdef SIGHUP
+  signal(SIGHUP, signal_handler);
+#endif
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+}
+
+#endif /* IS_WINDOWS */
+
+/* Returns true if `-h` or `--help` was requested in the command line before
+ * the first positional argument, while honoring the options that consume an
+ * argument (per `optstring`), so e.g. `-s --help` is NOT treated as a help
+ * request. The scan stops at the first positional like getopt() does: a `-h`
+ * after a positional is an extra operand for getopt to reject, not a help
+ * request (chk-interrupt-exit-code). */
+static inline bool tool_help_requested(int argc, char *const argv[], const char *optstring) {
+  bool consume_next = false;
+  for (int i = 1; i < argc; ++i) {
+    if (consume_next) {
+      consume_next = false;
+      continue;
+    }
+    const char *const arg = argv[i];
+    if (arg[0] != '-' || arg[1] == '\0')
+      break; /* the first positional: getopt stops here, so must the scan */
+    if (strcmp(arg, "--") == 0)
+      break; /* end of options */
+    if (strcmp(arg, "--help") == 0)
+      return true;
+    if (arg[1] == '-')
+      continue; /* some other long option, let getopt handle it */
+    for (size_t j = 1; arg[j] != '\0'; ++j) {
+      const char opt = arg[j];
+      if (opt == 'h')
+        return true;
+      const char *const optdef = strchr(optstring, opt);
+      if (!optdef)
+        break; /* unknown option, getopt will report it */
+      if (optdef[1] == ':') {
+        if (arg[j + 1] != '\0')
+          break; /* the rest of the cluster is the option argument */
+        consume_next = true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/* Whether a name contains control characters (a table name may contain any
+ * byte except NUL; when emitted raw into a dump stream it could break the
+ * format or reroute data, and when printed to a terminal it could leak
+ * escape sequences). */
+MDBX_MAYBE_UNUSED static inline bool tool_name_has_control(const char *name) {
+  for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+    if (*p < 0x20 || *p == 0x7f)
+      return true;
+  return false;
+}
+
+MDBX_MAYBE_UNUSED static inline bool tool_data_has_control(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    if (p[i] < 0x20 || p[i] == 0x7f)
+      return true;
+  return false;
+}
+
+/* Print a name replacing control characters with '?', so that no control or
+ * escape sequences leak into a terminal or into a dump stream. */
+MDBX_MAYBE_UNUSED static inline void tool_print_sanitized(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    putchar((p[i] < 0x20 || p[i] == 0x7f) ? '?' : p[i]);
+}
+
+/* Uniform version banner (as printed by the `-V` option of each tool). */
+static inline void tool_version_print(const char *tool) {
+  printf("mdbx_%s version %d.%d.%d.%d\n"
+         " - source: %s %s, commit %s, tree %s\n"
+         " - anchor: %s\n"
+         " - build: %s for %s by %s\n"
+         " - flags: %s\n"
+         " - options: %s\n",
+         tool, mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak,
+         mdbx_version.git.describe, mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree,
+         mdbx_sourcery_anchor, mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags,
+         mdbx_build.options);
+}
+
+/* Default logger shared by the tools that do not need custom formatting. */
+MDBX_MAYBE_UNUSED static inline void tool_logger_default(MDBX_log_level_t level, const char *function, int line,
+                                                         const char *fmt, va_list args) {
+  static const char *const prefixes[] = {
+      "!!!fatal: ", // 0 fatal
+      " ! ",        // 1 error
+      " ~ ",        // 2 warning
+      "   ",        // 3 notice
+      "   //",      // 4 verbose
+  };
+  if (!fmt)
+    return;
+  if (level >= 0 && level < MDBX_LOG_DEBUG) {
+    if (function && line && (size_t)level < ARRAY_LENGTH(prefixes))
+      fprintf(stderr, "%s", prefixes[level]);
+    vfprintf(stderr, fmt, args);
+  }
+}
+
+#endif /* MDBX_TOOLS_COMMON_H */
 #include <ctype.h>
 
 #if IS_WINDOWS
 
 /* Bit of madness for Windows console */
-#define mdbx_strerror mdbx_strerror_ANSI2OEM
-#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
 
 #include "mdbx-wingetopt.h"
 
-static volatile BOOL user_break;
-static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
-  (void)dwCtrlType;
-  user_break = true;
-  return true;
-}
-
-#else /* WINDOWS */
-
-static volatile sig_atomic_t user_break;
-static void signal_handler(int sig) {
-  (void)sig;
-  user_break = 1;
-}
-
-#endif /* !WINDOWS */
+#endif /* WINDOWS */
 
 static char *prog;
 static bool quiet = false;
+static bool dump_trailer_seen = false;
 static size_t lineno;
 static void error(const char *func, int rc) {
   if (!quiet) {
@@ -62,21 +192,6 @@ static void error(const char *func, int rc) {
               mdbx_strerror(rc));
     else
       fprintf(stderr, "%s: %s() error %d %s\n", prog, func, rc, mdbx_strerror(rc));
-  }
-}
-
-static void logger(MDBX_log_level_t level, const char *function, int line, const char *fmt, va_list args) {
-  static const char *const prefixes[] = {
-      "!!!fatal: ", // 0 fatal
-      " ! ",        // 1 error
-      " ~ ",        // 2 warning
-      "   ",        // 3 notice
-      "   //",      // 4 verbose
-  };
-  if (level >= 0 && level < MDBX_LOG_DEBUG) {
-    if (function && line && (size_t)level < ARRAY_LENGTH(prefixes))
-      fprintf(stderr, "%s", prefixes[level]);
-    vfprintf(stderr, fmt, args);
   }
 }
 
@@ -129,6 +244,7 @@ static bool valbool(char *line, const char *item, bool *value) {
 /*----------------------------------------------------------------------------*/
 
 static char *subname = nullptr;
+static const char *forced_subname = nullptr /* `-s`, takes priority over `database=` */;
 static int dbi_flags;
 static uint64_t sequence;
 static MDBX_canary canary;
@@ -156,23 +272,114 @@ static const flagbit dbflags[] = {{MDBX_REVERSEKEY, S("reversekey")}, {MDBX_DUPS
                                   {MDBX_DUPFIXED, S("dupfix")},       {MDBX_INTEGERDUP, S("integerdup")},
                                   {MDBX_REVERSEDUP, S("reversedup")}, {0, 0, nullptr}};
 
+static int badend(void) {
+  if (!quiet)
+    fprintf(stderr, "%s: line %" PRIiSIZE ": unexpected end of input\n", prog, lineno);
+  return errno ? errno : MDBX_ENODATA;
+}
+
+/* A byte that cannot occur inside a well-formed dump line: the bytevalue
+ * format is hex only and the print format escapes everything outside
+ * isprint(), so a raw control byte is always a malformed line. */
+#define LINE_SENTINEL '\x01'
+
+/* fgets() stops at an embedded NUL byte and hides the tail of the physical
+ * line from every strlen()-based consumer, silently swallowing it (load-nul-byte-silent-truncation):
+ * a dump line " \0JUNK" loaded as the empty value with the rest dropped,
+ * and `database=na\0me` created the table `na`. To make the exact amount
+ * read by fgets() recoverable, the untouched buffer tail is pre-filled with
+ * the sentinel byte (line_sentinel_fill()); every fetched fragment is then
+ * verified to be NUL-free and to end exactly at the terminator written by
+ * fgets() itself (line_fetched_length()). */
+static void line_sentinel_fill(char *line, size_t capacity, size_t from) {
+  memset(line + from, LINE_SENTINEL, capacity - from);
+}
+
+static int line_fetched_length(const char *line, size_t capacity, size_t *fetched) {
+  const char *const sentinel = memchr(line, LINE_SENTINEL, capacity);
+  if (unlikely(sentinel == line))
+    /* a raw control byte right at the fragment start */
+    goto badline;
+  /* no sentinel left: fgets() filled the whole buffer, the line continues */
+  const size_t len = (sentinel == nullptr) ? capacity - 1 : (size_t)(sentinel - line) - 1;
+  if (unlikely(memchr(line, 0, len) != nullptr))
+    /* an embedded NUL: fgets() stopped at it, the line tail is untrusted */
+    goto badline;
+  if (unlikely(sentinel != nullptr && line[len] != 0))
+    /* not the fgets() terminator: a raw control byte mimics the sentinel */
+    goto badline;
+  *fetched = len;
+  return MDBX_SUCCESS;
+
+badline:
+  if (!quiet)
+    fprintf(stderr, "%s: line %" PRIiSIZE ": NUL or control byte inside the line\n", prog, lineno);
+  return MDBX_ENODATA;
+}
+
 static int readhdr(void) {
   /* reset parameters */
   if (subname) {
     free(subname);
     subname = nullptr;
   }
+  if (forced_subname) {
+    subname = osal_strdup(forced_subname);
+    if (!subname) {
+      if (!quiet)
+        perror("strdup()");
+      exit(EXIT_FAILURE);
+    }
+  }
   dbi_flags = 0;
   sequence = 0;
+  const size_t lineno_at_start = lineno;
 
   while (true) {
     errno = 0;
-    if (fgets(data_buf.iov_base, (int)data_buf.iov_len, stdin) == nullptr)
+    line_sentinel_fill(data_buf.iov_base, data_buf.iov_len, 0);
+    if (fgets(data_buf.iov_base, (int)data_buf.iov_len, stdin) == nullptr) {
+      if (lineno != lineno_at_start) {
+        /* the input ended in the middle of a table's header: a truncated dump */
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": unexpected end of input (dump truncated)\n", prog, lineno);
+        return MDBX_ENODATA;
+      }
       return errno ? errno : EOF;
+    }
     if (user_break)
       return MDBX_EINTR;
 
     lineno++;
+
+    size_t len;
+    int err = line_fetched_length(data_buf.iov_base, data_buf.iov_len, &len);
+    if (unlikely(err != MDBX_SUCCESS))
+      return err;
+
+    /* A full buffer without a newline: the line is longer, e.g. a long table name. */
+    while (len + 1 == data_buf.iov_len && ((char *)data_buf.iov_base)[len - 1] != '\n') {
+      char *const line = osal_realloc(data_buf.iov_base, data_buf.iov_len * 2);
+      if (!line) {
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": out of memory, line too long\n", prog, lineno);
+        return MDBX_ENOMEM;
+      }
+      data_buf.iov_base = line;
+      data_buf.iov_len *= 2;
+      /* keep the line terminated in case the fgets() below hits EOF */
+      line[len] = 0;
+      line_sentinel_fill(line, data_buf.iov_len, len + 1);
+      errno = 0;
+      if (fgets(line + len, (int)(data_buf.iov_len - len), stdin) == nullptr)
+        break;
+      size_t more;
+      err = line_fetched_length(line + len, data_buf.iov_len - len, &more);
+      if (unlikely(err != MDBX_SUCCESS))
+        return err;
+      len += more;
+    }
+
     uint64_t u64;
 
     if (valnum(data_buf.iov_base, "VERSION", &u64)) {
@@ -216,7 +423,14 @@ static int readhdr(void) {
 
     str = valstr(data_buf.iov_base, "database");
     if (str) {
-      if (*str) {
+      /* `-s` wins over `database=`; an empty value names the table whose name is the empty string */
+      if (!forced_subname) {
+        if (tool_name_has_control(str)) {
+          if (!quiet)
+            fprintf(stderr, "%s: line %" PRIiSIZE ": invalid database name containing control characters\n", prog,
+                    lineno);
+          exit(EXIT_FAILURE);
+        }
         free(subname);
         subname = osal_strdup(str);
         if (!subname) {
@@ -353,12 +567,6 @@ static int readhdr(void) {
   return EOF;
 }
 
-static int badend(void) {
-  if (!quiet)
-    fprintf(stderr, "%s: line %" PRIiSIZE ": unexpected end of input\n", prog, lineno);
-  return errno ? errno : MDBX_ENODATA;
-}
-
 static inline uint8_t unhex(const char *hex) {
   int8_t hi = hex[0];
   hi = (hi | 0x20) - 'a';
@@ -371,7 +579,7 @@ static inline uint8_t unhex(const char *hex) {
   return (uint8_t)(hi << 4 | lo);
 }
 
-__hot static int readline(MDBX_val *out, MDBX_val *buf) {
+__hot static int readline(MDBX_val *out, MDBX_val *buf, bool *concise) {
   if (user_break)
     return MDBX_EINTR;
 
@@ -383,8 +591,10 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
     if (c != ' ') {
       lineno++;
       if (fgets(buf->iov_base, (int)buf->iov_len, stdin)) {
-        if (c == 'D' && !strncmp(buf->iov_base, "ATA=END", STRLENOF("ATA=END")))
+        if (c == 'D' && !strncmp(buf->iov_base, "ATA=END", STRLENOF("ATA=END"))) {
+          dump_trailer_seen = true;
           return EOF;
+        }
       }
       return badend();
     }
@@ -394,17 +604,31 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
   int c = fgetc(stdin);
   if (c == EOF)
     return errno ? errno : EOF;
-  if (c == ' ')
+  if (c == ' ') {
+    if (concise)
+      *concise = true;
     return (ungetc(c, stdin) == c) ? MDBX_SUCCESS : (errno ? errno : EOF);
+  }
 
   char *line = buf->iov_base;
   line[0] = (char)c;
   line[1] = 0;
-  if (c != '\n' && fgets(line + 1, (int)buf->iov_len - 1, stdin) == nullptr)
-    return errno ? errno : EOF;
+  if (c != '\n') {
+    line_sentinel_fill(line, buf->iov_len, 1);
+    errno = 0;
+    if (fgets(line + 1, (int)buf->iov_len - 1, stdin) == nullptr)
+      return errno ? errno : EOF;
+  }
   lineno++;
 
-  size_t len = strlen(line);
+  size_t len;
+  if (c == '\n') {
+    len = 1;
+  } else {
+    int err = line_fetched_length(line, buf->iov_len, &len);
+    if (unlikely(err != MDBX_SUCCESS))
+      return err;
+  }
   if (len > 0) {
     /* Is buffer too short? */
     while (line[len - 1] != '\n') {
@@ -417,12 +641,17 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
       }
       buf->iov_base = line;
       buf->iov_len *= 2;
+      line_sentinel_fill(line, buf->iov_len, len);
 
       /* continue read line */
       errno = 0;
       if (fgets(line + len, (int)(buf->iov_len - len), stdin) == nullptr)
         return errno ? errno : EOF;
-      len += strlen(line + len);
+      size_t more;
+      const int err = line_fetched_length(line + len, buf->iov_len - len, &more);
+      if (unlikely(err != MDBX_SUCCESS))
+        return err;
+      len += more;
     }
     /* strip '\n' at the end */
     line[--len] = '\0';
@@ -436,7 +665,7 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
         if (r[1] == '\\') {
           *w++ = '\\';
         } else {
-          if (r + 3 > end || !isxdigit(r[1]) || !isxdigit(r[2]))
+          if (r + 3 > end || !isxdigit((unsigned char)r[1]) || !isxdigit((unsigned char)r[2]))
             return badend();
           *w++ = unhex(++r);
         }
@@ -451,7 +680,7 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
     if (len & 1)
       return badend();
     while (r < end) {
-      if (!isxdigit(r[0]) || !isxdigit(r[1]))
+      if (!isxdigit((unsigned char)r[0]) || !isxdigit((unsigned char)r[1]))
         return badend();
       *w++ = unhex(r);
       r += 2;
@@ -463,10 +692,11 @@ __hot static int readline(MDBX_val *out, MDBX_val *buf) {
   return MDBX_SUCCESS;
 }
 
-static void usage(void) {
-  fprintf(stderr,
+static void usage_msg(FILE *out) {
+  fprintf(out,
           "usage: %s "
-          "[-V] [-q] [-a] [-f file] [-s name] [-N] [-p] [-T] [-r] [-n] dbpath\n"
+          "[-V] [-q] [-a] [-b number] [-L megabytes] [-d percent] [-G geometry] [-f file] [-s name] [-N] [-p] [-T] "
+          "[-r] [-n] [-h|--help] dbpath\n"
           "  -V\t\tprint version and exit.\n"
           "  -q\t\tbe quiet.\n"
           "  -a\t\tappend records in input order (required for custom comparators).\n"
@@ -487,13 +717,23 @@ static void usage(void) {
           "  -p\t\tpurge target table(s) before loading.\n"
           "  -T\t\tread plaintext.\n"
           "  -r\t\trescue mode (ignore errors to load corrupted DB dump).\n"
-          "  -n\t\tdon't use subdirectory for newly created database (MDBX_NOSUBDIR).\n",
+          "  -n\t\tdon't use subdirectory for newly created database (MDBX_NOSUBDIR).\n"
+          "  -h|--help\tprint this usage message and exit.\n",
           prog);
+}
+
+static void usage(void) {
+  usage_msg(stderr);
   exit(EXIT_FAILURE);
 }
 
+static void help(void) {
+  usage_msg(stdout);
+  exit(EXIT_SUCCESS);
+}
+
 static int equal_or_greater(const MDBX_val *a, const MDBX_val *b) {
-  return (a->iov_len == b->iov_len && memcmp(a->iov_base, b->iov_base, a->iov_len) == 0) ? 0 : 1;
+  return (a->iov_len == b->iov_len && memcmp_checklen(a->iov_base, b->iov_base, a->iov_len) == 0) ? 0 : 1;
 }
 
 int main(int argc, char *argv[]) {
@@ -503,6 +743,7 @@ int main(int argc, char *argv[]) {
   MDBX_cursor *mc = nullptr;
   MDBX_dbi dbi;
   char *envname = nullptr;
+  char *input_file = nullptr;
   int envflags = MDBX_SAFE_NOSYNC | MDBX_ACCEDE, putflags = MDBX_UPSERT;
   bool rescue = false;
   bool purge = false;
@@ -520,6 +761,9 @@ int main(int argc, char *argv[]) {
   if (argc < 2)
     usage();
 
+  if (tool_help_requested(argc, argv, "ab:L:d:G:fn:s:NpTVrqh"))
+    help();
+
   while ((i = getopt(argc, argv,
                      "a"
                      "b:"
@@ -534,33 +778,27 @@ int main(int argc, char *argv[]) {
                      "T"
                      "V"
                      "r"
-                     "q")) != EOF) {
+                     "q"
+                     "h")) != EOF) {
     switch (i) {
+    case 'h':
+      help();
+      break;
     case 'V':
-      printf("mdbx_load version %d.%d.%d.%d\n"
-             " - source: %s %s, commit %s, tree %s\n"
-             " - anchor: %s\n"
-             " - build: %s for %s by %s\n"
-             " - flags: %s\n"
-             " - options: %s\n",
-             mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak, mdbx_version.git.describe,
-             mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree, mdbx_sourcery_anchor,
-             mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags, mdbx_build.options);
+      tool_version_print("load");
       return EXIT_SUCCESS;
     case 'a':
       putflags |= MDBX_APPEND;
       break;
     case 'f':
-      if (freopen(optarg, "r", stdin) == nullptr) {
-        if (!quiet)
-          fprintf(stderr, "%s: %s: open: %s\n", prog, optarg, mdbx_strerror(errno));
-        return EXIT_FAILURE;
-      }
+      input_file = optarg;
       break;
     case 'n':
       envflags |= MDBX_NOSUBDIR;
       break;
     case 's':
+      free(subname);
+      forced_subname = optarg;
       subname = osal_strdup(optarg);
       break;
     case 'N':
@@ -615,28 +853,35 @@ int main(int argc, char *argv[]) {
     }
   }
 
-  if (optind != argc - 1)
-    usage();
+  if (optind != argc - 1) {
+    /* The man page promises the standard input by default and requires
+     * dbpath as the last argument. When '-f' consumed the only remaining
+     * argument as its file, treat that argument as the dbpath and fall
+     * back to stdin. */
+    if (input_file && optind == argc) {
+      envname = input_file;
+      input_file = nullptr;
+    } else {
+      usage();
+    }
+  } else {
+    envname = argv[optind];
+  }
 
-#if IS_WINDOWS
-  SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true);
-#else
-#ifdef SIGPIPE
-  signal(SIGPIPE, signal_handler);
-#endif
-#ifdef SIGHUP
-  signal(SIGHUP, signal_handler);
-#endif
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
-#endif /* !WINDOWS */
+  tool_break_setup();
 
-  envname = argv[optind];
+  if (input_file) {
+    if (freopen(input_file, "r", stdin) == nullptr) {
+      if (!quiet)
+        fprintf(stderr, "%s: %s: open: %s\n", prog, input_file, mdbx_strerror(errno));
+      return EXIT_FAILURE;
+    }
+  }
   if (!quiet) {
     printf("mdbx_load %s (%s, T-%s)\nRunning for %s...\n", mdbx_version.git.describe, mdbx_version.git.datetime,
            mdbx_version.git.tree, envname);
     fflush(nullptr);
-    mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, logger);
+    mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, tool_logger_default);
   }
 
   data_buf.iov_len = 4096;
@@ -770,6 +1015,76 @@ int main(int argc, char *argv[]) {
       goto bailout;
     }
 
+    /* Purge before the sequence is restored: a purge resets it. With `-s` every section loads into the same table,
+     * so it is purged only once. */
+    if (purge) {
+      if (subname) {
+        err = mdbx_drop(txn, dbi, false);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          error("mdbx_drop", err);
+          goto bailout;
+        }
+      } else {
+        /* The MAIN section of a multi-table dump carries only the raw
+         * records: the named tables' descriptors are MAIN records too, so
+         * mdbx_drop() refuses MAIN while any named table exists, and a real
+         * drop would also destroy the tables loaded by the earlier sections
+         * (load-purge-multitable-trailing-main: -p failed with MDBX_INCOMPATIBLE on the trailing MAIN
+         * section of every multi-table dump, leaving a partial load).
+         * Purge the raw remainder instead: delete every MAIN record that
+         * does not name a table, using the same ACCEDE probe mdbx_dump
+         * uses to split a database into sections. */
+        /* The probes bind a dbi slot per probed key and log a NOTICE for
+         * every raw record that merely looks like a table name; raise the
+         * threshold for the scan so the purge stays silent. */
+        if (!quiet)
+          mdbx_setup_debug(MDBX_LOG_WARN, MDBX_DBG_DONTCHANGE, MDBX_LOGGER_DONTCHANGE);
+        MDBX_cursor *purge_cursor;
+        err = mdbx_cursor_open(txn, dbi, &purge_cursor);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          error("mdbx_cursor_open", err);
+          goto bailout;
+        }
+        MDBX_val purge_key;
+        err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_FIRST);
+        while (err == MDBX_SUCCESS) {
+          if (user_break) {
+            err = MDBX_EINTR;
+            break;
+          }
+          MDBX_dbi named_dbi;
+          const int probe_rc = mdbx_dbi_open_ex2(txn, &purge_key, MDBX_DB_ACCEDE, &named_dbi, nullptr, nullptr);
+          if (probe_rc != MDBX_INCOMPATIBLE) {
+            /* a table descriptor (or a probe error): never a raw record */
+            if (unlikely(probe_rc != MDBX_SUCCESS)) {
+              err = probe_rc;
+              break;
+            }
+            /* release the slot so a long MAIN section cannot exhaust maxdbs */
+            mdbx_dbi_close(env, named_dbi);
+            err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_NEXT);
+            continue;
+          }
+          err = mdbx_cursor_del(purge_cursor, 0);
+          if (unlikely(err != MDBX_SUCCESS))
+            break;
+          err = mdbx_cursor_get(purge_cursor, &purge_key, nullptr, MDBX_NEXT);
+        }
+        if (err == MDBX_NOTFOUND)
+          err = MDBX_SUCCESS;
+        mdbx_cursor_close(purge_cursor);
+        if (!quiet)
+          mdbx_setup_debug(MDBX_LOG_NOTICE, MDBX_DBG_DONTCHANGE, MDBX_LOGGER_DONTCHANGE);
+        if (unlikely(err != MDBX_SUCCESS)) {
+          if (err != MDBX_EINTR)
+            error("purge-maindb", err);
+          goto bailout;
+        }
+      }
+      if (forced_subname)
+        purge = false;
+    }
+
     uint64_t present_sequence;
     err = mdbx_dbi_sequence(txn, dbi, &present_sequence, 0);
     if (unlikely(err != MDBX_SUCCESS)) {
@@ -791,14 +1106,6 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    if (purge) {
-      err = mdbx_drop(txn, dbi, false);
-      if (unlikely(err != MDBX_SUCCESS)) {
-        error("mdbx_drop", err);
-        goto bailout;
-      }
-    }
-
     if (putflags & MDBX_APPEND)
       putflags = (dbi_flags & MDBX_DUPSORT) ? putflags | MDBX_APPENDDUP : putflags & ~MDBX_APPENDDUP;
 
@@ -811,28 +1118,46 @@ int main(int argc, char *argv[]) {
     size_t count = 0;
     MDBX_val key = {.iov_base = nullptr, .iov_len = 0}, data = {.iov_base = nullptr, .iov_len = 0};
     while (err == MDBX_SUCCESS) {
-      err = readline(&key, &key_buf);
-      if (err == EOF)
-        break;
+      dump_trailer_seen = false;
+      err = readline(&key, &key_buf, nullptr);
+      if (err == EOF) {
+        if (mode & NOHDR || dump_trailer_seen)
+          break;
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": unexpected end of input (dump truncated)\n", prog, lineno);
+        err = MDBX_ENODATA;
+        goto bailout;
+      }
       if (err) {
         if (!quiet)
           fprintf(stderr, "%s: line %" PRIiSIZE ": failed to read %s\n", prog, lineno, "key");
         goto bailout;
       }
 
-      err = readline(&data, &data_buf);
+      bool data_concise = false;
+      err = readline(&data, &data_buf, &data_concise);
       if (err) {
         if (!quiet)
           fprintf(stderr, "%s: line %" PRIiSIZE ": failed to read %s\n", prog, lineno, "value");
         goto bailout;
       }
+      if (data_concise) {
+        if (!quiet)
+          fprintf(stderr, "%s: line %" PRIiSIZE ": concise-repeat marker for a value\n", prog, lineno);
+        err = MDBX_ENODATA;
+        goto bailout;
+      }
 
       err = mdbx_cursor_put(mc, &key, &data, putflags);
-      if (err == MDBX_KEYEXIST && putflags)
+      /* A skipped record must not end the loop, which runs while `err` is MDBX_SUCCESS. */
+      if (err == MDBX_KEYEXIST && putflags) {
+        err = MDBX_SUCCESS;
         continue;
+      }
       if (err == MDBX_BAD_VALSIZE && rescue) {
         if (!quiet)
           fprintf(stderr, "%s: skip line %" PRIiSIZE ": due to %s\n", prog, lineno, mdbx_strerror(err));
+        err = MDBX_SUCCESS;
         continue;
       }
       if (unlikely(err != MDBX_SUCCESS)) {
@@ -855,6 +1180,8 @@ int main(int argc, char *argv[]) {
 
       if (should_checkpoint) {
         err = mdbx_txn_checkpoint(txn, MDBX_TXN_NOMETASYNC, nullptr);
+        if (err == MDBX_RESULT_TRUE)
+          err = MDBX_SUCCESS /* the batch changed nothing */;
         if (unlikely(err != MDBX_SUCCESS)) {
           error("mdbx_txn_checkpoint", err);
           goto bailout;
@@ -904,6 +1231,9 @@ int main(int argc, char *argv[]) {
   case MDBX_EINTR:
     if (!quiet)
       fprintf(stderr, "Interrupted by signal/user\n");
+    break;
+  case MDBX_ENODATA:
+    /* readhdr() already reported the truncated dump */
     break;
   default:
     error("readline", err);

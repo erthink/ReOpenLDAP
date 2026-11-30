@@ -1,4 +1,4 @@
-/* This file is part of the libmdbx amalgamated source code (v0.14.3-0-g251562b2 at 2026-08-09T13:18:46+03:00).
+/* This file is part of the libmdbx amalgamated source code (v0.15.0-749-g935385aa at 2026-11-29T10:00:36Z).
  *
  * libmdbx (aka MDBX) is an extremely fast, compact, powerful, embeddedable, transactional key-value storage engine with
  * open-source code. MDBX has a specific set of properties and capabilities, focused on creating unique lightweight
@@ -25,22 +25,159 @@
 #define xMDBX_TOOLS /* Avoid using internal ASSERT(), etc */
 #include "mdbx-internals.h"
 
+#ifndef MDBX_TOOLS_COMMON_H
+#define MDBX_TOOLS_COMMON_H
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+
+#if IS_WINDOWS
+
+/* Bit of madness for Windows console */
+#ifndef mdbx_strerror
+#define mdbx_strerror mdbx_strerror_ANSI2OEM
+#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
+#endif
+
+static volatile BOOL user_break;
+static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
+  (void)dwCtrlType;
+  user_break = user_break ? 2 : 1;
+  return true;
+}
+
+static inline void tool_break_setup(void) { SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true); }
+
+#else /* !IS_WINDOWS */
+
+static volatile sig_atomic_t user_break;
+static void signal_handler(int sig) {
+  (void)sig;
+  user_break = user_break ? 2 : 1;
+}
+
+static inline void tool_break_setup(void) {
+#ifdef SIGPIPE
+  signal(SIGPIPE, signal_handler);
+#endif
+#ifdef SIGHUP
+  signal(SIGHUP, signal_handler);
+#endif
+  signal(SIGINT, signal_handler);
+  signal(SIGTERM, signal_handler);
+}
+
+#endif /* IS_WINDOWS */
+
+/* Returns true if `-h` or `--help` was requested in the command line before
+ * the first positional argument, while honoring the options that consume an
+ * argument (per `optstring`), so e.g. `-s --help` is NOT treated as a help
+ * request. The scan stops at the first positional like getopt() does: a `-h`
+ * after a positional is an extra operand for getopt to reject, not a help
+ * request (chk-interrupt-exit-code). */
+static inline bool tool_help_requested(int argc, char *const argv[], const char *optstring) {
+  bool consume_next = false;
+  for (int i = 1; i < argc; ++i) {
+    if (consume_next) {
+      consume_next = false;
+      continue;
+    }
+    const char *const arg = argv[i];
+    if (arg[0] != '-' || arg[1] == '\0')
+      break; /* the first positional: getopt stops here, so must the scan */
+    if (strcmp(arg, "--") == 0)
+      break; /* end of options */
+    if (strcmp(arg, "--help") == 0)
+      return true;
+    if (arg[1] == '-')
+      continue; /* some other long option, let getopt handle it */
+    for (size_t j = 1; arg[j] != '\0'; ++j) {
+      const char opt = arg[j];
+      if (opt == 'h')
+        return true;
+      const char *const optdef = strchr(optstring, opt);
+      if (!optdef)
+        break; /* unknown option, getopt will report it */
+      if (optdef[1] == ':') {
+        if (arg[j + 1] != '\0')
+          break; /* the rest of the cluster is the option argument */
+        consume_next = true;
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+/* Whether a name contains control characters (a table name may contain any
+ * byte except NUL; when emitted raw into a dump stream it could break the
+ * format or reroute data, and when printed to a terminal it could leak
+ * escape sequences). */
+MDBX_MAYBE_UNUSED static inline bool tool_name_has_control(const char *name) {
+  for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+    if (*p < 0x20 || *p == 0x7f)
+      return true;
+  return false;
+}
+
+MDBX_MAYBE_UNUSED static inline bool tool_data_has_control(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    if (p[i] < 0x20 || p[i] == 0x7f)
+      return true;
+  return false;
+}
+
+/* Print a name replacing control characters with '?', so that no control or
+ * escape sequences leak into a terminal or into a dump stream. */
+MDBX_MAYBE_UNUSED static inline void tool_print_sanitized(const void *data, size_t size) {
+  const unsigned char *p = (const unsigned char *)data;
+  for (size_t i = 0; i < size; ++i)
+    putchar((p[i] < 0x20 || p[i] == 0x7f) ? '?' : p[i]);
+}
+
+/* Uniform version banner (as printed by the `-V` option of each tool). */
+static inline void tool_version_print(const char *tool) {
+  printf("mdbx_%s version %d.%d.%d.%d\n"
+         " - source: %s %s, commit %s, tree %s\n"
+         " - anchor: %s\n"
+         " - build: %s for %s by %s\n"
+         " - flags: %s\n"
+         " - options: %s\n",
+         tool, mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak,
+         mdbx_version.git.describe, mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree,
+         mdbx_sourcery_anchor, mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags,
+         mdbx_build.options);
+}
+
+/* Default logger shared by the tools that do not need custom formatting. */
+MDBX_MAYBE_UNUSED static inline void tool_logger_default(MDBX_log_level_t level, const char *function, int line,
+                                                         const char *fmt, va_list args) {
+  static const char *const prefixes[] = {
+      "!!!fatal: ", // 0 fatal
+      " ! ",        // 1 error
+      " ~ ",        // 2 warning
+      "   ",        // 3 notice
+      "   //",      // 4 verbose
+  };
+  if (!fmt)
+    return;
+  if (level >= 0 && level < MDBX_LOG_DEBUG) {
+    if (function && line && (size_t)level < ARRAY_LENGTH(prefixes))
+      fprintf(stderr, "%s", prefixes[level]);
+    vfprintf(stderr, fmt, args);
+  }
+}
+
+#endif /* MDBX_TOOLS_COMMON_H */
 #include <ctype.h>
 
 #if IS_WINDOWS
 
 /* Bit of madness for Windows console */
-#define mdbx_strerror mdbx_strerror_ANSI2OEM
-#define mdbx_strerror_r mdbx_strerror_r_ANSI2OEM
 
 #include "mdbx-wingetopt.h"
-
-static volatile BOOL user_break;
-static BOOL WINAPI ConsoleBreakHandlerRoutine(DWORD dwCtrlType) {
-  (void)dwCtrlType;
-  user_break = 1;
-  return true;
-}
 
 static uint64_t GetMilliseconds(void) {
   LARGE_INTEGER Counter, Frequency;
@@ -49,15 +186,7 @@ static uint64_t GetMilliseconds(void) {
              : 0;
 }
 
-#else /* WINDOWS */
-
-static volatile sig_atomic_t user_break;
-static void signal_handler(int sig) {
-  (void)sig;
-  user_break = 1;
-}
-
-#endif /* !WINDOWS */
+#endif /* WINDOWS */
 
 #define EXIT_INTERRUPTED (EXIT_FAILURE + 4)
 #define EXIT_FAILURE_SYS (EXIT_FAILURE + 3)
@@ -201,20 +330,23 @@ static void logger(MDBX_log_level_t level, const char *function, int line, const
   enum MDBX_chk_severity severity = prio + kind;
   FILE *out = prefix(severity);
   if (out) {
-    vfprintf(out, fmt, args);
-    const size_t fmt_len = strlen(fmt);
-    const bool have_lf = (fmt_len > 0 && fmt[fmt_len - 1] == '\n');
-    if (level == MDBX_LOG_FATAL && function && line) {
-      if (have_lf)
-        for (size_t i = 0; i < line_struct.scope_depth; ++i)
-          fputs("   ", out);
-      fprintf(out, have_lf ? "          %s(), %u" : " (%s:%u)", function + (strncmp(function, "mdbx_", 5) ? 0 : 5),
-              line);
-      lf();
-    } else if (have_lf) {
-      line_struct.empty = true;
-      line_struct.severity = LINE_SEVERITY_NONE;
-      line_count += 1;
+    if (fmt) {
+      vfprintf(out, fmt, args);
+      const size_t fmt_len = strlen(fmt);
+      const bool have_lf = (fmt_len > 0 && fmt[fmt_len - 1] == '\n');
+      if (level == MDBX_LOG_FATAL && function && line) {
+        if (have_lf)
+          for (size_t i = 0; i < line_struct.scope_depth; ++i)
+            fputs("   ", out);
+        fprintf(out, have_lf ? "          %s(), %u" : " (%s:%u)", function + (strncmp(function, "mdbx_", 5) ? 0 : 5),
+                line);
+        lf();
+      } else if (have_lf) {
+        line_struct.empty = true;
+        line_struct.severity = LINE_SEVERITY_NONE;
+        line_count += 1;
+      } else
+        lf();
     } else
       lf();
   }
@@ -275,14 +407,19 @@ static void scope_pop(MDBX_chk_context_t *ctx, MDBX_chk_scope_t *scope, MDBX_chk
   flush();
 }
 
+static bool table_matched;
+
 static MDBX_chk_user_table_cookie_t *table_filter(MDBX_chk_context_t *ctx, const MDBX_val *name,
                                                   MDBX_db_flags_t flags) {
   (void)ctx;
   (void)flags;
-  return (!only_table.iov_base ||
-          (only_table.iov_len == name->iov_len && memcmp(only_table.iov_base, name->iov_base, name->iov_len) == 0))
-             ? (void *)(intptr_t)-1
-             : nullptr;
+  if (!only_table.iov_base)
+    return (void *)(intptr_t)-1;
+  const bool match =
+      (only_table.iov_len == name->iov_len && memcmp_checklen(only_table.iov_base, name->iov_base, name->iov_len) == 0);
+  /* an unknown -s target must not silently pass as success */
+  table_matched |= match;
+  return match ? (void *)(intptr_t)-1 : nullptr;
 }
 
 static int stage_begin(MDBX_chk_context_t *ctx, enum MDBX_chk_stage stage) {
@@ -352,10 +489,10 @@ static const MDBX_chk_callbacks_t cb = {.check_break = check_break,
                                         .print_chars = print_chars,
                                         .print_format = print_format};
 
-static void usage(const char *progname) {
-  fprintf(stderr,
+static void usage_msg(const char *progname, FILE *out) {
+  fprintf(out,
           "usage: %s "
-          "[-V] [-v] [-q] [-c] [-0|1|2] [-w] [-d] [-i] [-s table] [-u|U] db_pathname\n"
+          "[-V] [-v] [-q] [-c] [-0|1|2] [-w] [-d] [-i] [-s table] [-u|U] [-h|--help] db_pathname\n"
           "  -V\t\tprint version and exit\n"
           "  -v\t\tmore verbose, could be repeated upto 9 times for extra details\n"
           "  -q\t\tbe quiet\n"
@@ -368,9 +505,19 @@ static void usage(const char *progname) {
           "  -U\t\twarmup and try lock database pages in memory before checking\n"
           "  -0|1|2\tforce using specific meta-page 0, or 2 for checking\n"
           "  -t\t\tturn to a specified meta-page on successful check\n"
-          "  -T\t\tturn to a specified meta-page EVEN ON UNSUCCESSFUL CHECK!\n",
+          "  -T\t\tturn to a specified meta-page EVEN ON UNSUCCESSFUL CHECK!\n"
+          "  -h|--help\tprint this usage message and exit\n",
           progname);
+}
+
+static void usage(const char *progname) {
+  usage_msg(progname, stderr);
   exit(EXIT_INTERRUPTED);
+}
+
+static void help(const char *progname) {
+  usage_msg(progname, stdout);
+  exit(EXIT_SUCCESS);
 }
 
 static int conclude(MDBX_chk_context_t *ctx) {
@@ -425,6 +572,9 @@ int main(int argc, char *argv[]) {
   if (argc < 2)
     usage(progname);
 
+  if (tool_help_requested(argc, argv, "uU012TVvhqnwctdis:h"))
+    help(progname);
+
 #if IS_WINDOWS
   uint64_t timestamp_start, timestamp_finish;
   timestamp_start = GetMilliseconds();
@@ -451,18 +601,14 @@ int main(int argc, char *argv[]) {
                           "t"
                           "d"
                           "i"
-                          "s:")) != EOF;) {
+                          "s:"
+                          "h")) != EOF;) {
     switch (i) {
+    case 'h':
+      help(progname);
+      break;
     case 'V':
-      printf("mdbx_chk version %d.%d.%d.%d\n"
-             " - source: %s %s, commit %s, tree %s\n"
-             " - anchor: %s\n"
-             " - build: %s for %s by %s\n"
-             " - flags: %s\n"
-             " - options: %s\n",
-             mdbx_version.major, mdbx_version.minor, mdbx_version.patch, mdbx_version.tweak, mdbx_version.git.describe,
-             mdbx_version.git.datetime, mdbx_version.git.commit, mdbx_version.git.tree, mdbx_sourcery_anchor,
-             mdbx_build.datetime, mdbx_build.target, mdbx_build.compiler, mdbx_build.flags, mdbx_build.options);
+      tool_version_print("chk");
       return EXIT_SUCCESS;
     case 'v':
       if (++verbosity > 9)
@@ -556,18 +702,7 @@ int main(int argc, char *argv[]) {
   if (rc)
     exit(rc);
 
-#if IS_WINDOWS
-  SetConsoleCtrlHandler(ConsoleBreakHandlerRoutine, true);
-#else
-#ifdef SIGPIPE
-  signal(SIGPIPE, signal_handler);
-#endif
-#ifdef SIGHUP
-  signal(SIGHUP, signal_handler);
-#endif
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
-#endif /* !WINDOWS */
+  tool_break_setup();
 
   const char *const db_pathname = argv[optind];
   print(MDBX_chk_result,
@@ -599,13 +734,7 @@ int main(int argc, char *argv[]) {
     rc = mdbx_env_open_for_recovery(env, db_pathname, stuck_meta, (env_flags & MDBX_RDONLY) ? false : true);
   } else {
     rc = mdbx_env_open(env, db_pathname, env_flags, 0);
-    if ((env_flags & MDBX_EXCLUSIVE) && (rc == MDBX_BUSY ||
-#if IS_WINDOWS
-                                         rc == ERROR_LOCK_VIOLATION || rc == ERROR_SHARING_VIOLATION
-#else
-                                         rc == EBUSY || rc == EAGAIN
-#endif
-                                         )) {
+    if ((env_flags & MDBX_EXCLUSIVE) && (rc == MDBX_BUSY || osal_is_sharing_violation_error(rc))) {
       const size_t cookie = print(MDBX_chk_resolution, "Try open in non-exclusive mode...");
       env_flags = (env_flags & ~MDBX_EXCLUSIVE) | MDBX_ACCEDE;
       rc = mdbx_env_open(env, db_pathname, env_flags, 0);
@@ -640,6 +769,12 @@ int main(int argc, char *argv[]) {
       rc = 0;
   }
 
+  if (only_table.iov_base && !table_matched) {
+    /* a mistyped -s target must not silently "check nothing" */
+    error_fmt("table `%.*s` is not found.", (int)only_table.iov_len, (char *)only_table.iov_base);
+    rc = MDBX_NOTFOUND;
+  }
+
 bailout:
   if (env) {
     const bool dont_sync = rc != 0 || chk.result.total_problems || (chk_flags & MDBX_CHK_READWRITE) == 0;
@@ -647,8 +782,13 @@ bailout:
   }
   flush();
   if (rc) {
+    /* an interruption must win over the error-code mapping: every mdbx
+     * error is negative, so MDBX_EINTR from a signal used to fall through
+     * to EXIT_FAILURE_MDBX and EXIT_INTERRUPTED was unreachable (chk-interrupt-exit-code) */
+    if (user_break)
+      return EXIT_INTERRUPTED;
     if (rc > 0)
-      return user_break ? EXIT_INTERRUPTED : EXIT_FAILURE_SYS;
+      return EXIT_FAILURE_SYS;
     return EXIT_FAILURE_MDBX;
   }
 
